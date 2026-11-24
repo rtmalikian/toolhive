@@ -108,6 +108,14 @@ func restartAllContainers(ctx context.Context, workloadManager workloads.Manager
 		workloadNames[i] = workload.Name
 	}
 
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "restart")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Println("No workloads managed by the active runtime to restart")
+		}
+		return nil
+	}
+
 	return restartMultipleWorkloads(ctx, workloadManager, workloadNames, foreground)
 }
 
@@ -135,6 +143,14 @@ func restartWorkloadsByGroup(ctx context.Context, workloadManager workloads.Mana
 
 	if len(workloadNames) == 0 {
 		fmt.Printf("No workloads found in group '%s' to restart\n", groupName)
+		return nil
+	}
+
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "restart")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Printf("No workloads managed by the active runtime found in group '%s' to restart\n", groupName)
+		}
 		return nil
 	}
 

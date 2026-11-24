@@ -90,6 +90,12 @@ type RunConfig struct {
 	// BaseName is the base name used for the container (without prefixes)
 	BaseName string `json:"base_name,omitempty" yaml:"base_name,omitempty"`
 
+	// ContainerRuntime records the container runtime family that owns this
+	// workload (for example, "docker", "apple", or "kubernetes") so subsequent
+	// lifecycle commands do not misclassify or remove state under a different
+	// runtime when auto-detection order changes.
+	ContainerRuntime string `json:"container_runtime,omitempty" yaml:"container_runtime,omitempty"`
+
 	// Transport is the transport mode (stdio, sse, or streamable-http)
 	Transport types.TransportType `json:"transport" yaml:"transport" enums:"stdio,sse,streamable-http,inspector"`
 
@@ -852,6 +858,9 @@ func (c *RunConfig) GetBaseName() string {
 
 // SaveState saves the run configuration to the state store
 func (c *RunConfig) SaveState(ctx context.Context) error {
+	if c.RemoteURL == "" && c.ContainerRuntime == "" && c.Deployer != nil {
+		c.ContainerRuntime = rt.Family(c.Deployer)
+	}
 	return state.SaveRunConfig(ctx, c)
 }
 

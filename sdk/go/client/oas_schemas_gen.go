@@ -4912,6 +4912,22 @@ type DeleteDefaultSecretNotFoundApplicationJSON string
 
 func (*DeleteDefaultSecretNotFoundApplicationJSON) deleteDefaultSecretRes() {}
 
+type DeleteGroupConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s DeleteGroupConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*DeleteGroupConflict) deleteGroupRes() {}
+
 type DeleteGroupInternalServerErrorApplicationJSON string
 
 func (*DeleteGroupInternalServerErrorApplicationJSON) deleteGroupRes() {}
@@ -5090,6 +5106,22 @@ type DeleteWorkloadBadRequestApplicationJSON string
 
 func (*DeleteWorkloadBadRequestApplicationJSON) deleteWorkloadRes() {}
 
+type DeleteWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s DeleteWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*DeleteWorkloadConflict) deleteWorkloadRes() {}
+
 type DeleteWorkloadNotFoundApplicationJSON string
 
 func (*DeleteWorkloadNotFoundApplicationJSON) deleteWorkloadRes() {}
@@ -5101,6 +5133,22 @@ func (*DeleteWorkloadsAcceptedApplicationJSON) deleteWorkloadsRes() {}
 type DeleteWorkloadsBadRequestApplicationJSON string
 
 func (*DeleteWorkloadsBadRequestApplicationJSON) deleteWorkloadsRes() {}
+
+type DeleteWorkloadsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s DeleteWorkloadsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*DeleteWorkloadsConflict) deleteWorkloadsRes() {}
 
 type ExportWorkloadNotFoundApplicationJSON string
 
@@ -5575,6 +5623,22 @@ func (s GetWorkloadLogsBadRequest) Read(p []byte) (n int, err error) {
 }
 
 func (*GetWorkloadLogsBadRequest) getWorkloadLogsRes() {}
+
+type GetWorkloadLogsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s GetWorkloadLogsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*GetWorkloadLogsConflict) getWorkloadLogsRes() {}
 
 type GetWorkloadLogsNotFound struct {
 	Data io.Reader
@@ -18717,6 +18781,22 @@ type RestartWorkloadBadRequestApplicationJSON string
 
 func (*RestartWorkloadBadRequestApplicationJSON) restartWorkloadRes() {}
 
+type RestartWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s RestartWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*RestartWorkloadConflict) restartWorkloadRes() {}
+
 type RestartWorkloadNotFoundApplicationJSON string
 
 func (*RestartWorkloadNotFoundApplicationJSON) restartWorkloadRes() {}
@@ -18728,6 +18808,22 @@ func (*RestartWorkloadsAcceptedApplicationJSON) restartWorkloadsRes() {}
 type RestartWorkloadsBadRequestApplicationJSON string
 
 func (*RestartWorkloadsBadRequestApplicationJSON) restartWorkloadsRes() {}
+
+type RestartWorkloadsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s RestartWorkloadsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*RestartWorkloadsConflict) restartWorkloadsRes() {}
 
 // HeaderForward contains configuration for injecting headers into requests to remote servers.
 // Ref: #/components/schemas/RunnerHeaderForwardConfig
@@ -18843,6 +18939,11 @@ type RunnerRunConfig struct {
 	ContainerLabels OptRunnerRunConfigContainerLabels `json:"container_labels"`
 	// ContainerName is the name of the container.
 	ContainerName OptString `json:"container_name"`
+	// ContainerRuntime records the container runtime family that owns this
+	// workload (for example, "docker", "apple", or "kubernetes") so subsequent
+	// lifecycle commands do not misclassify or remove state under a different
+	// runtime when auto-detection order changes.
+	ContainerRuntime OptString `json:"container_runtime"`
 	// Debug indicates whether debug mode is enabled.
 	Debug                    OptBool                    `json:"debug"`
 	EmbeddedAuthServerConfig OptAuthenticationRunConfig `json:"embedded_auth_server_config"`
@@ -19035,6 +19136,11 @@ func (s *RunnerRunConfig) GetContainerLabels() OptRunnerRunConfigContainerLabels
 // GetContainerName returns the value of ContainerName.
 func (s *RunnerRunConfig) GetContainerName() OptString {
 	return s.ContainerName
+}
+
+// GetContainerRuntime returns the value of ContainerRuntime.
+func (s *RunnerRunConfig) GetContainerRuntime() OptString {
+	return s.ContainerRuntime
 }
 
 // GetDebug returns the value of Debug.
@@ -19355,6 +19461,11 @@ func (s *RunnerRunConfig) SetContainerLabels(val OptRunnerRunConfigContainerLabe
 // SetContainerName sets the value of ContainerName.
 func (s *RunnerRunConfig) SetContainerName(val OptString) {
 	s.ContainerName = val
+}
+
+// SetContainerRuntime sets the value of ContainerRuntime.
+func (s *RunnerRunConfig) SetContainerRuntime(val OptString) {
+	s.ContainerRuntime = val
 }
 
 // SetDebug sets the value of Debug.
@@ -21385,6 +21496,22 @@ type StopWorkloadBadRequestApplicationJSON string
 
 func (*StopWorkloadBadRequestApplicationJSON) stopWorkloadRes() {}
 
+type StopWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s StopWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*StopWorkloadConflict) stopWorkloadRes() {}
+
 type StopWorkloadNotFoundApplicationJSON string
 
 func (*StopWorkloadNotFoundApplicationJSON) stopWorkloadRes() {}
@@ -21396,6 +21523,22 @@ func (*StopWorkloadsAcceptedApplicationJSON) stopWorkloadsRes() {}
 type StopWorkloadsBadRequestApplicationJSON string
 
 func (*StopWorkloadsBadRequestApplicationJSON) stopWorkloadsRes() {}
+
+type StopWorkloadsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s StopWorkloadsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*StopWorkloadsConflict) stopWorkloadsRes() {}
 
 // ACLUserConfig contains ACL user authentication configuration.
 // A nil value is a valid no-auth configuration: the store connects without
@@ -23497,6 +23640,22 @@ func (*UpdateSecretResponse) updateDefaultSecretRes() {}
 type UpdateWorkloadBadRequestApplicationJSON string
 
 func (*UpdateWorkloadBadRequestApplicationJSON) updateWorkloadRes() {}
+
+type UpdateWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s UpdateWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*UpdateWorkloadConflict) updateWorkloadRes() {}
 
 type UpdateWorkloadNotFoundApplicationJSON string
 

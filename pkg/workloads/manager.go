@@ -7,17 +7,21 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/adrg/xdg"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
@@ -35,6 +39,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/workloads/lister"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 	"github.com/stacklok/toolhive/pkg/workloads/types"
+	workloaderrors "github.com/stacklok/toolhive/pkg/workloads/types/errors"
 )
 
 // CompletionFunc is a function that can be called to wait for an async operation to complete.
@@ -360,6 +365,9 @@ func (d *DefaultManager) StopWorkloads(ctx context.Context, names []string) (Com
 			return nil, fmt.Errorf("invalid workload name '%s': %w", name, err)
 		}
 	}
+	if err := d.preflightRuntimeOwnership(ctx, names); err != nil {
+		return nil, err
+	}
 
 	group, gctx := errgroup.WithContext(ctx)
 	// Process each workload
@@ -381,10 +389,17 @@ func (d *DefaultManager) stopSingleWorkload(ctx context.Context, name string) er
 	// First, try to load the run configuration to check if it's a remote workload
 	runConfig, err := runner.LoadState(childCtx, name)
 	if err != nil {
-		// If we can't load the state, it might be a container workload or the workload doesn't exist.
-		// Try to stop it as a container workload. Without a run config we cannot recover the proxy
-		// port for port-based cleanup, so pass nil.
-		return d.stopContainerWorkload(childCtx, name, nil)
+		if errors.Is(err, workloaderrors.ErrRunConfigNotFound) {
+			return d.stopContainerWorkloadWithOwnership(childCtx, name, nil, nil)
+		}
+		ownership, ownErr := loadSavedWorkloadOwnership(childCtx, name)
+		if ownErr != nil {
+			return ownErr
+		}
+		if ownership != nil && ownership.RemoteURL != "" {
+			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+		}
+		return d.stopContainerWorkloadWithOwnership(childCtx, name, nil, ownership)
 	}
 
 	// Check if this is a remote workload
@@ -393,7 +408,7 @@ func (d *DefaultManager) stopSingleWorkload(ctx context.Context, name string) er
 	}
 
 	// This is a container-based workload
-	return d.stopContainerWorkload(childCtx, name, runConfig)
+	return d.stopContainerWorkloadWithOwnership(childCtx, name, runConfig, ownershipFromRunConfig(runConfig))
 }
 
 // stopRemoteWorkload stops a remote workload
@@ -468,6 +483,19 @@ func remoteProxyActive(status rt.WorkloadStatus) bool {
 // when the run config could not be loaded; it is used only for port-based proxy
 // cleanup when the tracked PID is unavailable.
 func (d *DefaultManager) stopContainerWorkload(ctx context.Context, name string, runConfig *runner.RunConfig) error {
+	return d.stopContainerWorkloadWithOwnership(ctx, name, runConfig, ownershipFromRunConfig(runConfig))
+}
+
+func (d *DefaultManager) stopContainerWorkloadWithOwnership(
+	ctx context.Context,
+	name string,
+	runConfig *runner.RunConfig,
+	ownership *savedWorkloadOwnership,
+) error {
+	if err := d.checkOwnershipRuntimeMismatch(name, ownership); err != nil {
+		return err
+	}
+
 	container, err := d.runtime.GetWorkloadInfo(ctx, name)
 	if err != nil {
 		if errors.Is(err, rt.ErrWorkloadNotFound) {
@@ -476,6 +504,10 @@ func (d *DefaultManager) stopContainerWorkload(ctx context.Context, name string,
 			return nil
 		}
 		return fmt.Errorf("failed to find workload %s: %w", name, err)
+	}
+
+	if err := d.verifyCanonicalRuntimeOwnership(ctx, name, ownership, &container); err != nil {
+		return err
 	}
 
 	running := container.IsRunning()
@@ -718,6 +750,9 @@ func (d *DefaultManager) spawnDetached(ctx context.Context, runConfig *runner.Ru
 
 	// Set environment variables for the detached process
 	detachedCmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s", process.ToolHiveDetachedEnv, process.ToolHiveDetachedValue))
+	if envEntry := d.pinnedRuntimeEnv(runConfig); envEntry != "" {
+		detachedCmd.Env = append(detachedCmd.Env, envEntry)
+	}
 
 	// If we need the decrypt password, set it as an environment variable in the detached process.
 	// NOTE: This breaks the abstraction slightly since this is only relevant for the CLI, but there
@@ -765,10 +800,35 @@ func (d *DefaultManager) spawnDetached(ctx context.Context, runConfig *runner.Ru
 	return detachedCmd.Process.Pid, nil
 }
 
+func (d *DefaultManager) pinnedRuntimeEnv(runConfig *runner.RunConfig) string {
+	if runConfig == nil || runConfig.RemoteURL != "" || os.Getenv("TOOLHIVE_RUNTIME") != "" {
+		return ""
+	}
+	pinnedRuntime := runConfig.ContainerRuntime
+	if pinnedRuntime == "" {
+		pinnedRuntime = rt.Family(d.runtime)
+	}
+	if pinnedRuntime == "" {
+		return ""
+	}
+	return fmt.Sprintf("TOOLHIVE_RUNTIME=%s", pinnedRuntime)
+}
+
 // GetLogs retrieves the logs of a container.
 // The lines parameter specifies the maximum number of lines to return from the end of the logs.
 // If lines is 0, all logs are returned.
 func (d *DefaultManager) GetLogs(ctx context.Context, workloadName string, follow bool, lines int) (string, error) {
+	ownership, err := loadSavedWorkloadOwnership(ctx, workloadName)
+	if err != nil {
+		return "", err
+	}
+	if ownership != nil && ownership.RemoteURL != "" {
+		return "", fmt.Errorf("%w: %s (remote workload has no container logs)", rt.ErrWorkloadNotFound, workloadName)
+	}
+	if err := d.preflightRuntimeOwnership(ctx, []string{workloadName}); err != nil {
+		return "", err
+	}
+
 	// Get the logs from the runtime with line limiting
 	logs, err := d.runtime.GetWorkloadLogs(ctx, workloadName, follow, lines)
 	if err != nil {
@@ -841,10 +901,17 @@ func (d *DefaultManager) deleteWorkload(ctx context.Context, name string) error 
 	// First, check if this is a remote workload by trying to load its run configuration
 	runConfig, err := runner.LoadState(childCtx, name)
 	if err != nil {
-		// If we can't load the state, it might be a container workload or the workload doesn't exist.
-		// Continue with the container-based deletion logic. Without a run config we cannot recover the
-		// proxy port for port-based cleanup, so pass nil.
-		return d.deleteContainerWorkload(childCtx, name, nil)
+		if errors.Is(err, workloaderrors.ErrRunConfigNotFound) {
+			return d.deleteContainerWorkloadWithOwnership(childCtx, name, nil, nil)
+		}
+		ownership, ownErr := loadSavedWorkloadOwnership(childCtx, name)
+		if ownErr != nil {
+			return ownErr
+		}
+		if ownership != nil && ownership.RemoteURL != "" {
+			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+		}
+		return d.deleteContainerWorkloadWithOwnership(childCtx, name, nil, ownership)
 	}
 
 	// If this is a remote workload (has RemoteURL), handle it differently
@@ -853,7 +920,7 @@ func (d *DefaultManager) deleteWorkload(ctx context.Context, name string) error 
 	}
 
 	// This is a container-based workload, use the existing logic
-	return d.deleteContainerWorkload(childCtx, name, runConfig)
+	return d.deleteContainerWorkloadWithOwnership(childCtx, name, runConfig, ownershipFromRunConfig(runConfig))
 }
 
 // deleteRemoteWorkload handles deletion of a remote workload
@@ -883,14 +950,306 @@ func (d *DefaultManager) deleteRemoteWorkload(ctx context.Context, name string, 
 	return nil
 }
 
+type savedWorkloadOwnership struct {
+	BaseName         string `json:"base_name"`
+	Name             string `json:"name"`
+	ContainerName    string `json:"container_name"`
+	ContainerRuntime string `json:"container_runtime"`
+	RemoteURL        string `json:"remote_url"`
+	IsolateNetwork   bool   `json:"isolate_network"`
+}
+
+func (o *savedWorkloadOwnership) canonicalBase(fallback string) string {
+	if o == nil {
+		return fallback
+	}
+	if o.BaseName != "" {
+		return o.BaseName
+	}
+	if o.Name != "" {
+		return o.Name
+	}
+	return fallback
+}
+
+func ownershipFromRunConfig(runConfig *runner.RunConfig) *savedWorkloadOwnership {
+	if runConfig == nil {
+		return nil
+	}
+	return &savedWorkloadOwnership{
+		BaseName:         strings.TrimSpace(runConfig.BaseName),
+		Name:             strings.TrimSpace(runConfig.Name),
+		ContainerName:    strings.TrimSpace(runConfig.ContainerName),
+		ContainerRuntime: strings.TrimSpace(runConfig.ContainerRuntime),
+		RemoteURL:        strings.TrimSpace(runConfig.RemoteURL),
+		IsolateNetwork:   runConfig.IsolateNetwork,
+	}
+}
+
+// loadSavedWorkloadOwnership reads only the ownership fields from a persisted
+// RunConfig so runtime and identity guards still work even if unrelated fields
+// fail full deserialization. It returns (nil, nil) only when the configuration
+// does not exist; I/O and JSON syntax errors fail closed.
+func loadSavedWorkloadOwnership(ctx context.Context, name string) (*savedWorkloadOwnership, error) {
+	reader, err := state.LoadRunConfigJSON(ctx, name)
+	if err != nil {
+		if errors.Is(err, workloaderrors.ErrRunConfigNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read saved configuration for workload %q: %w", name, err)
+	}
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			slog.Warn("failed to close run configuration reader", "workload", name, "error", closeErr)
+		}
+	}()
+
+	var ownership savedWorkloadOwnership
+	if err := json.NewDecoder(reader).Decode(&ownership); err != nil {
+		return nil, fmt.Errorf("failed to parse saved configuration metadata for workload %q: %w", name, err)
+	}
+	ownership.BaseName = strings.TrimSpace(ownership.BaseName)
+	ownership.Name = strings.TrimSpace(ownership.Name)
+	ownership.ContainerName = strings.TrimSpace(ownership.ContainerName)
+	ownership.ContainerRuntime = strings.TrimSpace(ownership.ContainerRuntime)
+	ownership.RemoteURL = strings.TrimSpace(ownership.RemoteURL)
+	return &ownership, nil
+}
+
+// RuntimeFamily returns the canonical runtime family name for this manager's
+// active container runtime (for example "docker", "apple", or "kubernetes"), or
+// an empty string if the runtime does not declare one.
+func (d *DefaultManager) RuntimeFamily() string {
+	return rt.Family(d.runtime)
+}
+
+// SkippedWorkload describes a workload skipped during a bulk operation because
+// it belongs to a different container runtime than the active one.
+type SkippedWorkload struct {
+	Name    string
+	Runtime string
+}
+
+// FilterWorkloadsForActiveRuntime partitions workload names into those
+// manageable by manager's active runtime (including remote workloads and legacy
+// workloads without a persisted container_runtime) and those owned by a
+// different container runtime. Unreadable configs remain in included so
+// downstream ownership checks fail closed rather than silently skipping them.
+func FilterWorkloadsForActiveRuntime(
+	ctx context.Context,
+	manager Manager,
+	names []string,
+) (included []string, skipped []SkippedWorkload) {
+	provider, ok := manager.(interface{ RuntimeFamily() string })
+	if !ok {
+		return names, nil
+	}
+	activeFamily := provider.RuntimeFamily()
+	if activeFamily == "" {
+		return names, nil
+	}
+	for _, name := range names {
+		ownership, err := loadSavedWorkloadOwnership(ctx, name)
+		if err != nil || ownership == nil || ownership.RemoteURL != "" ||
+			ownership.ContainerRuntime == "" || ownership.ContainerRuntime == activeFamily {
+			included = append(included, name)
+			continue
+		}
+		skipped = append(skipped, SkippedWorkload{
+			Name:    name,
+			Runtime: ownership.ContainerRuntime,
+		})
+	}
+	return included, skipped
+}
+
+func (d *DefaultManager) checkOwnershipRuntimeMismatch(name string, ownership *savedWorkloadOwnership) error {
+	if ownership == nil || ownership.RemoteURL != "" || ownership.ContainerRuntime == "" {
+		return nil
+	}
+	activeFamily := rt.Family(d.runtime)
+	if activeFamily == "" || ownership.ContainerRuntime == activeFamily {
+		return nil
+	}
+	return httperr.WithCode(
+		fmt.Errorf(
+			"workload %q is managed by the %q runtime, but the active runtime is %q (re-run with TOOLHIVE_RUNTIME=%s)",
+			name, ownership.ContainerRuntime, activeFamily, ownership.ContainerRuntime,
+		),
+		http.StatusConflict,
+	)
+}
+
+func verifyContainerMatchesSavedOwnership(
+	name string,
+	ownership *savedWorkloadOwnership,
+	container *rt.ContainerInfo,
+	canonicalBase string,
+) error {
+	if ownership == nil || container == nil {
+		return nil
+	}
+	expectedBase := ownership.canonicalBase(name)
+	if canonicalBase != "" && expectedBase != "" && canonicalBase != expectedBase {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"workload %q conflicts with container %q owned by workload %q",
+				name, container.Name, canonicalBase,
+			),
+			http.StatusConflict,
+		)
+	}
+	if ownership.ContainerName != "" && container.Name != "" && container.Name != ownership.ContainerName {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"workload %q expects container %q, but runtime resolved container %q",
+				name, ownership.ContainerName, container.Name,
+			),
+			http.StatusConflict,
+		)
+	}
+	return nil
+}
+
+// verifyCanonicalRuntimeOwnership ensures that neither the requested workload
+// name nor the canonical base name carried on container.Labels belongs to a
+// workload persisted under a different container runtime, a remote workload,
+// or a different canonical workload identity on the same runtime.
+func (d *DefaultManager) verifyCanonicalRuntimeOwnership(
+	ctx context.Context,
+	name string,
+	ownership *savedWorkloadOwnership,
+	container *rt.ContainerInfo,
+) error {
+	if err := d.checkOwnershipRuntimeMismatch(name, ownership); err != nil {
+		return err
+	}
+	if container == nil {
+		return nil
+	}
+
+	canonicalBase := labels.GetContainerBaseName(container.Labels)
+	if ownership != nil {
+		if err := verifyContainerMatchesSavedOwnership(name, ownership, container, canonicalBase); err != nil {
+			return err
+		}
+		if canonicalBase == "" || canonicalBase == ownership.canonicalBase(name) {
+			return nil
+		}
+	}
+
+	if canonicalBase == "" {
+		return nil
+	}
+	canonicalOwnership, err := loadSavedWorkloadOwnership(ctx, canonicalBase)
+	if err != nil {
+		return err
+	}
+	if canonicalOwnership == nil {
+		return nil
+	}
+	if canonicalOwnership.RemoteURL != "" {
+		return httperr.WithCode(
+			fmt.Errorf("workload %q is a remote workload and cannot be managed via container %q", canonicalBase, name),
+			http.StatusConflict,
+		)
+	}
+	if err := d.checkOwnershipRuntimeMismatch(canonicalBase, canonicalOwnership); err != nil {
+		return err
+	}
+	return verifyContainerMatchesSavedOwnership(canonicalBase, canonicalOwnership, container, canonicalBase)
+}
+
+// preflightRuntimeOwnership synchronously verifies runtime and canonical
+// identity ownership for every workload name (including container aliases whose
+// canonical base name is stored in container labels) before lifecycle
+// operations execute or schedule async work.
+func (d *DefaultManager) preflightRuntimeOwnership(ctx context.Context, names []string) error {
+	if rt.Family(d.runtime) == "" {
+		return nil
+	}
+	for _, name := range names {
+		ownership, err := loadSavedWorkloadOwnership(ctx, name)
+		if err != nil {
+			return err
+		}
+		if ownership != nil {
+			if ownership.RemoteURL != "" {
+				continue
+			}
+			if mismatchErr := d.checkOwnershipRuntimeMismatch(name, ownership); mismatchErr != nil {
+				return mismatchErr
+			}
+			info, infoErr := d.runtime.GetWorkloadInfo(ctx, name)
+			if infoErr != nil {
+				continue
+			}
+			if err := d.verifyCanonicalRuntimeOwnership(ctx, name, ownership, &info); err != nil {
+				return err
+			}
+			continue
+		}
+		info, infoErr := d.runtime.GetWorkloadInfo(ctx, name)
+		if infoErr != nil {
+			continue
+		}
+		if err := d.verifyCanonicalRuntimeOwnership(ctx, name, nil, &info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DefaultManager) cleanupOrphanedRuntimeResources(
+	ctx context.Context,
+	name string,
+	ownership *savedWorkloadOwnership,
+) error {
+	if ownership == nil || !ownership.IsolateNetwork {
+		return nil
+	}
+	cleaner, ok := d.runtime.(rt.OrphanCleaner)
+	if !ok {
+		return nil
+	}
+	orphanTarget := ownership.ContainerName
+	if orphanTarget == "" {
+		orphanTarget = name
+	}
+	workloadBase := ownership.canonicalBase(name)
+	if cleanupErr := cleaner.CleanupOrphanedResources(ctx, workloadBase, orphanTarget); cleanupErr != nil {
+		if statusErr := d.statuses.SetWorkloadStatus(ctx, name, rt.WorkloadStatusError, cleanupErr.Error()); statusErr != nil {
+			slog.Warn("Failed to set workload status to error", "workload", name, "error", statusErr)
+		}
+		return fmt.Errorf("failed to clean up orphaned runtime resources for %s: %w", name, cleanupErr)
+	}
+	return nil
+}
+
 // deleteContainerWorkload handles deletion of a container-based workload (existing logic).
 // runConfig may be nil; when present it lets delete fall back to port-based proxy cleanup
 // if the tracked PID is unavailable (e.g. a missing status file).
 func (d *DefaultManager) deleteContainerWorkload(ctx context.Context, name string, runConfig *runner.RunConfig) error {
+	return d.deleteContainerWorkloadWithOwnership(ctx, name, runConfig, ownershipFromRunConfig(runConfig))
+}
+
+func (d *DefaultManager) deleteContainerWorkloadWithOwnership(
+	ctx context.Context,
+	name string,
+	runConfig *runner.RunConfig,
+	ownership *savedWorkloadOwnership,
+) error {
+	if err := d.checkOwnershipRuntimeMismatch(name, ownership); err != nil {
+		return err
+	}
 
 	// Find and validate the container
 	container, err := d.getWorkloadContainer(ctx, name)
 	if err != nil {
+		return err
+	}
+
+	if err := d.verifyCanonicalRuntimeOwnership(ctx, name, ownership, container); err != nil {
 		return err
 	}
 
@@ -913,11 +1272,15 @@ func (d *DefaultManager) deleteContainerWorkload(ctx context.Context, name strin
 			return err
 		}
 	} else {
-		// Container doesn't exist, but we still need to clean up state
-		// Use the workload name as baseName (they're typically the same)
-		baseName = name
+		// Container doesn't exist, but we still need to clean up state and any
+		// orphaned sidecars/networks left behind when the primary container was
+		// externally deleted.
+		baseName = ownership.canonicalBase(name)
 		isAuxiliary = false
-		slog.Debug("container not found for workload, proceeding with state cleanup", "workload", name)
+		slog.Debug("container not found for workload, proceeding with orphan and state cleanup", "workload", name)
+		if err := d.cleanupOrphanedRuntimeResources(ctx, name, ownership); err != nil {
+			return err
+		}
 	}
 
 	// Stop proxy-runner process AFTER container removal to prevent recreation
@@ -1174,6 +1537,9 @@ func (d *DefaultManager) DeleteWorkloads(ctx context.Context, names []string) (C
 			return nil, fmt.Errorf("invalid workload name '%s': %w", name, err)
 		}
 	}
+	if err := d.preflightRuntimeOwnership(ctx, names); err != nil {
+		return nil, err
+	}
 
 	group, gctx := errgroup.WithContext(ctx)
 
@@ -1194,6 +1560,9 @@ func (d *DefaultManager) RestartWorkloads(ctx context.Context, names []string, f
 			return nil, fmt.Errorf("invalid workload name '%s': %w", name, err)
 		}
 	}
+	if err := d.preflightRuntimeOwnership(ctx, names); err != nil {
+		return nil, err
+	}
 
 	group, gctx := errgroup.WithContext(ctx)
 
@@ -1211,6 +1580,9 @@ func (d *DefaultManager) UpdateWorkload(ctx context.Context, workloadName string
 	// Validate workload name
 	if err := types.ValidateWorkloadName(workloadName); err != nil {
 		return nil, fmt.Errorf("invalid workload name '%s': %w", workloadName, err)
+	}
+	if err := d.preflightRuntimeOwnership(ctx, []string{workloadName}); err != nil {
+		return nil, err
 	}
 
 	group, gctx := errgroup.WithContext(ctx)
@@ -1263,9 +1635,20 @@ func (d *DefaultManager) restartSingleWorkload(ctx context.Context, name string,
 	// First, try to load the run configuration to check if it's a remote workload
 	runConfig, err := runner.LoadState(ctx, name)
 	if err != nil {
-		// If we can't load the state, it might be a container workload or the workload doesn't exist
-		// Try to restart it as a container workload
-		return d.restartContainerWorkload(ctx, name, foreground)
+		if errors.Is(err, workloaderrors.ErrRunConfigNotFound) {
+			return d.restartContainerWorkloadWithOwnership(ctx, name, nil, foreground)
+		}
+		ownership, ownErr := loadSavedWorkloadOwnership(ctx, name)
+		if ownErr != nil {
+			return ownErr
+		}
+		if ownership != nil && ownership.RemoteURL != "" {
+			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+		}
+		if mismatchErr := d.checkOwnershipRuntimeMismatch(name, ownership); mismatchErr != nil {
+			return mismatchErr
+		}
+		return d.restartContainerWorkloadWithOwnership(ctx, name, ownership, foreground)
 	}
 
 	// Check policy gates before restarting — the loaded RunConfig carries the same
@@ -1283,7 +1666,11 @@ func (d *DefaultManager) restartSingleWorkload(ctx context.Context, name string,
 	}
 
 	// This is a container-based workload
-	return d.restartContainerWorkload(ctx, name, foreground)
+	ownership := ownershipFromRunConfig(runConfig)
+	if err := d.checkOwnershipRuntimeMismatch(name, ownership); err != nil {
+		return err
+	}
+	return d.restartContainerWorkloadWithOwnership(ctx, name, ownership, foreground)
 }
 
 // restartRemoteWorkload handles restarting a remote workload
@@ -1372,7 +1759,16 @@ func (d *DefaultManager) maybeSetupRemoteWorkload(
 // restartContainerWorkload handles restarting a container-based workload.
 // It blocks until the context is cancelled or there is already a supervisor process running.
 func (d *DefaultManager) restartContainerWorkload(ctx context.Context, name string, foreground bool) error {
-	workloadName, mcpRunner, err := d.maybeSetupContainerWorkload(ctx, name)
+	return d.restartContainerWorkloadWithOwnership(ctx, name, nil, foreground)
+}
+
+func (d *DefaultManager) restartContainerWorkloadWithOwnership(
+	ctx context.Context,
+	name string,
+	ownership *savedWorkloadOwnership,
+	foreground bool,
+) error {
+	workloadName, mcpRunner, err := d.maybeSetupContainerWorkload(ctx, name, ownership)
 	if err != nil {
 		return fmt.Errorf("failed to setup container workload: %w", err)
 	}
@@ -1388,7 +1784,11 @@ func (d *DefaultManager) restartContainerWorkload(ctx context.Context, name stri
 // A runner may not be returned if the workload is already running and supervised.
 //
 //nolint:gocyclo // Complexity is justified - handles multiple restart scenarios and edge cases
-func (d *DefaultManager) maybeSetupContainerWorkload(ctx context.Context, name string) (string, *runner.Runner, error) {
+func (d *DefaultManager) maybeSetupContainerWorkload(
+	ctx context.Context,
+	name string,
+	ownership *savedWorkloadOwnership,
+) (string, *runner.Runner, error) {
 	ctx, cancel := context.WithTimeout(ctx, AsyncOperationTimeout)
 	defer cancel()
 	// Get container info to resolve partial names and extract proper workload name
@@ -1397,6 +1797,9 @@ func (d *DefaultManager) maybeSetupContainerWorkload(ctx context.Context, name s
 
 	container, err := d.runtime.GetWorkloadInfo(ctx, name)
 	if err == nil {
+		if ownershipErr := d.verifyCanonicalRuntimeOwnership(ctx, name, ownership, &container); ownershipErr != nil {
+			return "", nil, ownershipErr
+		}
 		// If we found the container, use its actual container name for runtime operations
 		containerName = container.Name
 		// Extract the workload name (base name) from container labels for status operations

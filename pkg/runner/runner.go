@@ -55,6 +55,11 @@ import (
 // ErrContainerExitedRestartNeeded is returned when a container exits and needs to be restarted
 var ErrContainerExitedRestartNeeded = errors.New("container exited, restart needed")
 
+// ErrWorkloadSetupFailed is returned when deploying the workload container fails
+// before the transport starts. Callers can distinguish setup failures (which
+// rely on the runtime's own deployment rollback) from post-start exits.
+var ErrWorkloadSetupFailed = errors.New("failed to set up workload")
+
 // probeProtocolVersion is the MCP protocol revision the readiness probe advertises
 // in the JSON-RPC params.protocolVersion of its initialize handshake.
 //
@@ -555,7 +560,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.Config.MCPServerGeneration,
 		)
 		if err != nil {
-			return fmt.Errorf("failed to set up workload: %w", err)
+			return fmt.Errorf("%w: %w", ErrWorkloadSetupFailed, err)
 		}
 		setupResult = result
 		transportConfig.IngressToken = setupResult.IngressToken
@@ -692,7 +697,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	serverURL := transport.GenerateMCPServerURL(
 		transportType,
 		string(r.Config.ProxyMode),
-		"localhost",
+		effectiveProxyAccessHost(r.Config),
 		r.Config.Port,
 		r.Config.ContainerName,
 		r.Config.RemoteURL)
@@ -888,7 +893,13 @@ func (r *Runner) doesWorkloadExist(ctx context.Context, workloadName string) (bo
 
 	// For container workloads, verify the container actually exists in the runtime
 	// Create a runtime instance to check if container exists
-	backend, err := ct.NewFactory().Create(ctx)
+	factory := ct.NewFactory()
+	var backend rt.Runtime
+	if r.Config.ContainerRuntime != "" {
+		backend, err = factory.CreateWithRuntimeName(ctx, r.Config.ContainerRuntime)
+	} else {
+		backend, err = factory.Create(ctx)
+	}
 	if err != nil {
 		slog.Warn("Failed to create runtime to check container existence", "error", err)
 		// Fall back to status manager only

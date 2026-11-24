@@ -5,8 +5,10 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/url"
@@ -22,11 +24,14 @@ import (
 	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/registry"
 	"github.com/stacklok/toolhive/pkg/runner"
+	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/workloads"
+	workloaderrors "github.com/stacklok/toolhive/pkg/workloads/types/errors"
 )
 
 var runCmd = &cobra.Command{
@@ -352,13 +357,26 @@ func runForeground(ctx context.Context, workloadManager workloads.Manager, runne
 	// There's room for improvement in the factoring here.
 	// Shutdown and cancellation logic is unnecessarily spread across two goroutines.
 	err := <-errCh
-	if !process.IsDetached() {
+	if !process.IsDetached() && !shouldSkipForegroundCleanup(err, runnerConfig.Deployer) {
 		// #nosec G706 -- BaseName is from our config
 		slog.Info(fmt.Sprintf("RunWorkload Exited. Error: %v, stopping server %q", err, runnerConfig.BaseName))
 		cleanupAndWait(workloadManager, runnerConfig.BaseName)
 	}
 	return err
 
+}
+
+// shouldSkipForegroundCleanup reports whether err came from a failed
+// DeployWorkload on a runtime that already performed a complete,
+// deployment-scoped rollback (so generic DeleteWorkloads cleanup is unneeded
+// and would risk deleting a concurrent winning deployment). Runtimes without
+// atomic post-creation rollback (such as Docker/Podman) still run cleanup.
+func shouldSkipForegroundCleanup(err error, deployer runtime.Deployer) bool {
+	if !errors.Is(err, runner.ErrWorkloadSetupFailed) {
+		return false
+	}
+	rb, ok := deployer.(runtime.AtomicDeployRollback)
+	return ok && rb.HasAtomicDeployRollback()
 }
 
 func validateGroup(ctx context.Context, workloadsManager workloads.Manager, serverOrImage string) error {
@@ -473,8 +491,9 @@ func runFromConfigFile(ctx context.Context) error {
 		return fmt.Errorf("failed to create container runtime: %w", err)
 	}
 
-	// Set the runtime in the config
-	runConfig.Deployer = rt
+	if err := prepareImportedRunConfig(runConfig, rt); err != nil {
+		return err
+	}
 
 	// Create workload manager
 	workloadManager, err := workloads.NewManagerFromRuntime(rt)
@@ -487,6 +506,11 @@ func runFromConfigFile(ctx context.Context) error {
 	// exit code rather than silently failing in the background log.
 	if err := runner.EagerCheckCreateServer(ctx, runConfig); err != nil {
 		return fmt.Errorf("server creation blocked by policy: %w", err)
+	}
+
+	prevState, hadPrevState, err := validateAndSnapshotImportedState(ctx, runConfig, rt)
+	if err != nil {
+		return err
 	}
 
 	// Save the run config to disk in the usual directory (before running)
@@ -502,10 +526,215 @@ func runFromConfigFile(ctx context.Context) error {
 		err = workloadManager.RunWorkloadDetached(ctx, runConfig)
 	}
 	if err != nil {
+		restoreImportedRunConfigState(ctx, runConfig.BaseName, prevState, hadPrevState)
 		return err
 	}
 
 	return nil
+}
+
+func prepareImportedRunConfig(runConfig *runner.RunConfig, rt runtime.Runtime) error {
+	if _, hasAux := runConfig.ContainerLabels[labels.LabelAuxiliary]; hasAux {
+		return fmt.Errorf("label %q is reserved for trusted auxiliary deployments", labels.LabelAuxiliary)
+	}
+	if runConfig.BaseName == "" && runConfig.Name != "" {
+		runConfig.BaseName = runConfig.Name
+	}
+	runConfig.WithContainerName()
+	runConfig.WithStandardLabels()
+
+	runConfig.Deployer = rt
+	if runConfig.RemoteURL == "" {
+		if family := runtime.Family(rt); family != "" {
+			runConfig.ContainerRuntime = family
+		}
+	} else {
+		runConfig.ContainerRuntime = ""
+	}
+	return nil
+}
+
+func validateAndSnapshotImportedState(
+	ctx context.Context,
+	runConfig *runner.RunConfig,
+	rt runtime.Runtime,
+) ([]byte, bool, error) {
+	if err := validateImportedConfigContainerConflict(ctx, runConfig, rt); err != nil {
+		return nil, false, err
+	}
+	return validateImportedSavedState(ctx, runConfig, rt)
+}
+
+func validateImportedConfigContainerConflict(
+	ctx context.Context,
+	runConfig *runner.RunConfig,
+	rt runtime.Runtime,
+) error {
+	if runConfig == nil || rt == nil || runConfig.RemoteURL != "" {
+		return nil
+	}
+	targetBase := runConfig.BaseName
+	if targetBase == "" {
+		targetBase = runConfig.Name
+	}
+	if runConfig.ContainerName != "" {
+		if err := checkImportedContainerTarget(ctx, rt, runConfig.ContainerName, targetBase, runConfig.ContainerName); err != nil {
+			return err
+		}
+	}
+	if targetBase != "" && targetBase != runConfig.ContainerName {
+		if err := checkImportedContainerTarget(ctx, rt, targetBase, targetBase, runConfig.ContainerName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkImportedContainerTarget(
+	ctx context.Context,
+	rt runtime.Runtime,
+	lookupName, targetBase, targetContainerName string,
+) error {
+	existing, err := rt.GetWorkloadInfo(ctx, lookupName)
+	if err != nil {
+		if errors.Is(err, runtime.ErrWorkloadNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to inspect existing container %q before import: %w", lookupName, err)
+	}
+	if labels.IsAuxiliaryWorkload(existing.Labels) {
+		return fmt.Errorf(
+			"container %q exists as an auxiliary ToolHive workload and cannot be imported as workload %q",
+			existing.Name, targetBase,
+		)
+	}
+	existingBase := labels.GetContainerBaseName(existing.Labels)
+	if existingBase == "" {
+		existingBase = existing.Name
+	}
+	if existingBase != "" && targetBase != "" && existingBase != targetBase {
+		return fmt.Errorf(
+			"container %q belongs to workload %q and cannot be imported as workload %q",
+			existing.Name, existingBase, targetBase,
+		)
+	}
+	if targetContainerName != "" && existing.Name != "" && existing.Name != targetContainerName {
+		return fmt.Errorf(
+			"workload %q already has container %q and cannot be imported with container %q",
+			targetBase, existing.Name, targetContainerName,
+		)
+	}
+	return nil
+}
+
+func validateImportedSavedState(
+	ctx context.Context,
+	runConfig *runner.RunConfig,
+	rt runtime.Runtime,
+) ([]byte, bool, error) {
+	if runConfig == nil {
+		return nil, false, nil
+	}
+	baseName := runConfig.BaseName
+	if baseName == "" {
+		baseName = runConfig.Name
+	}
+	if baseName == "" {
+		return nil, false, nil
+	}
+
+	reader, err := state.LoadRunConfigJSON(ctx, baseName)
+	if err != nil {
+		if errors.Is(err, workloaderrors.ErrRunConfigNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to inspect existing saved configuration for %q before import: %w", baseName, err)
+	}
+	prevBytes, readErr := io.ReadAll(reader)
+	_ = reader.Close()
+	if readErr != nil {
+		return nil, false, fmt.Errorf("failed to read existing saved configuration for %q before import: %w", baseName, readErr)
+	}
+
+	var prev savedImportOwnership
+	if err := json.Unmarshal(prevBytes, &prev); err != nil {
+		return nil, false, fmt.Errorf("existing saved configuration for %q is unreadable and cannot be overwritten: %w", baseName, err)
+	}
+	if err := checkImportedSavedOwnership(baseName, prev, runConfig, rt); err != nil {
+		return nil, false, err
+	}
+	return prevBytes, true, nil
+}
+
+type savedImportOwnership struct {
+	ContainerName    string `json:"container_name"`
+	ContainerRuntime string `json:"container_runtime"`
+	RemoteURL        string `json:"remote_url"`
+}
+
+func checkImportedSavedOwnership(
+	baseName string,
+	prev savedImportOwnership,
+	runConfig *runner.RunConfig,
+	rt runtime.Runtime,
+) error {
+	prevIsRemote := strings.TrimSpace(prev.RemoteURL) != ""
+	importIsRemote := strings.TrimSpace(runConfig.RemoteURL) != ""
+	if prevIsRemote != importIsRemote {
+		return fmt.Errorf(
+			"workload %q already exists with a different workload type (remote=%t) and cannot be overwritten by import",
+			baseName, prevIsRemote,
+		)
+	}
+	if importIsRemote {
+		return nil
+	}
+	activeFamily := runtime.Family(rt)
+	savedRuntime := strings.TrimSpace(prev.ContainerRuntime)
+	if savedRuntime != "" && activeFamily != "" && savedRuntime != activeFamily {
+		return fmt.Errorf(
+			"workload %q is managed by the %q runtime, but the active runtime is %q (re-run with TOOLHIVE_RUNTIME=%s)",
+			baseName, savedRuntime, activeFamily, savedRuntime,
+		)
+	}
+	savedContainer := strings.TrimSpace(prev.ContainerName)
+	if savedContainer != "" && runConfig.ContainerName != "" && savedContainer != runConfig.ContainerName {
+		return fmt.Errorf(
+			"workload %q already owns container %q and cannot be overwritten with container %q",
+			baseName, savedContainer, runConfig.ContainerName,
+		)
+	}
+	return nil
+}
+
+func restoreImportedRunConfigState(ctx context.Context, baseName string, prevBytes []byte, hadPrevState bool) {
+	if baseName == "" {
+		return
+	}
+	if !hadPrevState {
+		if err := state.DeleteSavedRunConfig(ctx, baseName); err != nil {
+			slog.Warn("failed to remove saved state after failed import", "workload", baseName, "error", err)
+		}
+		return
+	}
+	store, err := state.NewRunConfigStore(state.DefaultAppName)
+	if err != nil {
+		slog.Warn("failed to open state store to restore saved config after failed import", "workload", baseName, "error", err)
+		return
+	}
+	writer, err := store.GetWriter(ctx, baseName)
+	if err != nil {
+		slog.Warn("failed to open saved config writer to restore state after failed import", "workload", baseName, "error", err)
+		return
+	}
+	if _, err := writer.Write(prevBytes); err != nil {
+		_ = state.AbortWriter(writer)
+		slog.Warn("failed to write restored saved config after failed import", "workload", baseName, "error", err)
+		return
+	}
+	if err := writer.Close(); err != nil {
+		slog.Warn("failed to close restored saved config after failed import", "workload", baseName, "error", err)
+	}
 }
 
 // validateRunFlags validates run command flags

@@ -113,6 +113,110 @@ func (f *fileStatusManager) isRemoteWorkload(ctx context.Context, workloadName s
 	return strings.TrimSpace(config.RemoteURL) != "", nil
 }
 
+type savedRunConfigSummary struct {
+	ContainerRuntime string            `json:"container_runtime"`
+	Group            string            `json:"group"`
+	Image            string            `json:"image"`
+	Port             json.RawMessage   `json:"port"`
+	Transport        string            `json:"transport"`
+	ProxyMode        string            `json:"proxy_mode"`
+	ContainerLabels  map[string]string `json:"container_labels"`
+}
+
+// getSavedRunConfigSummary reads minimal ownership and display metadata from a
+// workload's persisted run configuration, returning nil when absent or unreadable.
+func (f *fileStatusManager) getSavedRunConfigSummary(ctx context.Context, workloadName string) *savedRunConfigSummary {
+	if f.runConfigStore == nil {
+		return nil
+	}
+	exists, err := f.runConfigStore.Exists(ctx, workloadName)
+	if err != nil || !exists {
+		return nil
+	}
+	reader, err := f.runConfigStore.GetReader(ctx, workloadName)
+	if err != nil {
+		return nil
+	}
+	defer func() {
+		if err := reader.Close(); err != nil {
+			slog.Warn("failed to close reader", "error", err)
+		}
+	}()
+
+	var summary savedRunConfigSummary
+	if err := json.NewDecoder(reader).Decode(&summary); err != nil {
+		return nil
+	}
+	summary.ContainerRuntime = strings.TrimSpace(summary.ContainerRuntime)
+	summary.Group = strings.TrimSpace(summary.Group)
+	summary.Image = strings.TrimSpace(summary.Image)
+	summary.Transport = strings.TrimSpace(summary.Transport)
+	summary.ProxyMode = strings.TrimSpace(summary.ProxyMode)
+	return &summary
+}
+
+// hasRuntimeMismatch reports whether workloadName is persisted as owned by a
+// different container runtime family than f.runtime (for example, an Apple
+// workload inspected while Docker is active). When true, it also returns the
+// persisted summary so callers can populate group/package metadata without
+// querying the active runtime.
+func (f *fileStatusManager) hasRuntimeMismatch(ctx context.Context, workloadName string) (*savedRunConfigSummary, bool) {
+	activeFamily := rt.Family(f.runtime)
+	if activeFamily == "" {
+		return nil, false
+	}
+	summary := f.getSavedRunConfigSummary(ctx, workloadName)
+	if summary == nil || summary.ContainerRuntime == "" || summary.ContainerRuntime == activeFamily {
+		return nil, false
+	}
+	return summary, true
+}
+
+func applyRunConfigSummary(workload *core.Workload, summary *savedRunConfigSummary) {
+	if workload == nil || summary == nil {
+		return
+	}
+	if workload.Group == "" {
+		workload.Group = summary.Group
+	}
+	if workload.Package == "" {
+		workload.Package = summary.Image
+	}
+	if workload.Port == 0 && len(summary.Port) > 0 {
+		var port int
+		if err := json.Unmarshal(summary.Port, &port); err == nil && port > 0 {
+			workload.Port = port
+		}
+	}
+	applyRunConfigTransportAndLabels(workload, summary)
+	if workload.StatusContext == "" && summary.ContainerRuntime != "" {
+		workload.StatusContext = fmt.Sprintf("managed by %s runtime", summary.ContainerRuntime)
+	}
+}
+
+func applyRunConfigTransportAndLabels(workload *core.Workload, summary *savedRunConfigSummary) {
+	if workload.TransportType == "" && summary.Transport != "" {
+		if tType, err := transporttypes.ParseTransportType(summary.Transport); err == nil {
+			workload.TransportType = tType
+		}
+	}
+	if workload.ProxyMode == "" && workload.TransportType != "" {
+		workload.ProxyMode = types.GetEffectiveProxyMode(workload.TransportType, summary.ProxyMode)
+	}
+	if len(workload.Labels) > 0 || len(summary.ContainerLabels) == 0 {
+		return
+	}
+	userLabels := make(map[string]string)
+	for k, v := range summary.ContainerLabels {
+		if !labels.IsStandardToolHiveLabel(k) {
+			userLabels[k] = v
+		}
+	}
+	if len(userLabels) > 0 {
+		workload.Labels = userLabels
+	}
+}
+
 // remoteWorkloadConfig is a minimal struct to parse only the fields we need from RunConfig
 // without importing the runner package (which would create a circular dependency).
 type remoteWorkloadConfig struct {
@@ -242,33 +346,44 @@ func (f *fileStatusManager) GetWorkload(ctx context.Context, workloadName string
 
 	// If file was found, check if this is a remote workload
 	if fileFound {
-		// Check if this is a remote workload using the state package
-		remote, err := f.isRemoteWorkload(ctx, workloadName)
-		if err != nil {
-			// error is expected
-			slog.Debug("failed to check if workload is remote", "workload", workloadName, "error", err)
-		}
-		if remote {
-			// Populate remote workload data from run config
-			if err := f.populateRemoteWorkloadData(ctx, &result); err != nil {
-				slog.Warn("failed to populate remote workload data", "workload", workloadName, "error", err)
-				// Mark as remote even if we couldn't load full data
-				result.Remote = true
-				result.Package = "remote (data failed to load)"
-			}
-		}
-
-		// If workload is running, validate against runtime
-		if result.Status == rt.WorkloadStatusRunning {
-			return f.validateRunningWorkload(ctx, workloadName, result, pid)
-		}
-
-		// Return file data
-		return result, nil
+		return f.resolveFileWorkload(ctx, workloadName, result, pid)
 	}
 
 	// File not found, fall back to runtime check
 	return f.getWorkloadFromRuntime(ctx, workloadName)
+}
+
+func (f *fileStatusManager) resolveFileWorkload(
+	ctx context.Context,
+	workloadName string,
+	result core.Workload,
+	pid int,
+) (core.Workload, error) {
+	remote, err := f.isRemoteWorkload(ctx, workloadName)
+	if err != nil {
+		// error is expected
+		slog.Debug("failed to check if workload is remote", "workload", workloadName, "error", err)
+	}
+	if remote {
+		// Populate remote workload data from run config
+		if err := f.populateRemoteWorkloadData(ctx, &result); err != nil {
+			slog.Warn("failed to populate remote workload data", "workload", workloadName, "error", err)
+			// Mark as remote even if we couldn't load full data
+			result.Remote = true
+			result.Package = "remote (data failed to load)"
+		}
+	} else if summary, mismatch := f.hasRuntimeMismatch(ctx, workloadName); mismatch {
+		applyRunConfigSummary(&result, summary)
+		return result, nil
+	}
+
+	// If workload is running, validate against runtime
+	if result.Status == rt.WorkloadStatusRunning {
+		return f.validateRunningWorkload(ctx, workloadName, result, pid)
+	}
+
+	// Return file data
+	return result, nil
 }
 
 func (f *fileStatusManager) ListWorkloads(ctx context.Context, listAll bool, labelFilters []string) ([]core.Workload, error) {
@@ -925,6 +1040,13 @@ func (f *fileStatusManager) validateRunningWorkload(
 		return result, nil
 	}
 
+	// Preserve workloads owned by a different container runtime without querying
+	// or poisoning their status file from the currently active runtime.
+	if summary, mismatch := f.hasRuntimeMismatch(ctx, workloadName); mismatch {
+		applyRunConfigSummary(&result, summary)
+		return result, nil
+	}
+
 	// Get raw container info from runtime (before label filtering)
 	containerInfo, err := f.runtime.GetWorkloadInfo(ctx, workloadName)
 	if err != nil {
@@ -976,6 +1098,13 @@ func (f *fileStatusManager) handleRuntimeMissing(
 	if fileWorkload.Remote {
 		// Remote workloads don't exist in the container runtime, so it's normal for them to be missing
 		// Don't mark them as unhealthy
+		return fileWorkload, nil
+	}
+
+	// Do not mark a workload unhealthy when it belongs to another container
+	// runtime (e.g., an Apple container workload listed after Docker starts).
+	if summary, mismatch := f.hasRuntimeMismatch(ctx, workloadName); mismatch {
+		applyRunConfigSummary(&fileWorkload, summary)
 		return fileWorkload, nil
 	}
 
@@ -1158,6 +1287,14 @@ func (f *fileStatusManager) mergeRuntimeAndFileWorkloads(
 
 		if fileWorkload.Remote { // Remote workloads are not managed by the container runtime
 			continue // Skip remote workloads here, we add them in workload manager
+		}
+		if summary, mismatch := f.hasRuntimeMismatch(ctx, name); mismatch {
+			// Preserve the saved workload view (including persisted group and
+			// package metadata) without validating against or displaying a
+			// same-name container from a different runtime.
+			applyRunConfigSummary(&fileWorkload, summary)
+			workloadMap[name] = fileWorkload
+			continue
 		}
 		if runtimeContainer, exists := runtimeWorkloadMap[name]; exists {
 			// Validate running workloads similar to GetWorkload
